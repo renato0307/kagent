@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log/slog"
 	"math"
 	"net/http"
 	"net/url"
@@ -118,8 +117,6 @@ func newOpenAIProvider(cfg *configv1.ADKEmbeddingConfig) (*openAIProvider, error
 }
 
 func generateEmbeddings(ctx context.Context, client openai.Client, cfg *configv1.ADKEmbeddingConfig, provider string, isAzureFamily bool, texts []string) ([][]float32, error) {
-	log := logging.FromContext(ctx)
-
 	resp, err := client.Embeddings.New(ctx, openai.EmbeddingNewParams{
 		Model:      openai.EmbeddingModel(cfg.Model),
 		Input:      openai.EmbeddingNewParamsInputUnion{OfArrayOfStrings: texts},
@@ -133,7 +130,7 @@ func generateEmbeddings(ctx context.Context, client openai.Client, cfg *configv1
 	for i, item := range resp.Data {
 		raw[i] = float64ToFloat32(item.Embedding)
 	}
-	return processEmbeddings(log, raw, provider)
+	return processEmbeddings(ctx, raw, provider)
 }
 
 // embeddingPassthroughOpts uses models.PassthroughToken so the embedding client
@@ -257,8 +254,6 @@ func newOllamaProvider(cfg *configv1.ADKEmbeddingConfig) (*ollamaProvider, error
 }
 
 func (p *ollamaProvider) generate(ctx context.Context, texts []string) ([][]float32, error) {
-	log := logging.FromContext(ctx)
-
 	resp, err := p.client.Embed(ctx, &api.EmbedRequest{
 		Model:      p.config.Model,
 		Input:      texts,
@@ -267,7 +262,7 @@ func (p *ollamaProvider) generate(ctx context.Context, texts []string) ([][]floa
 	if err != nil {
 		return nil, fmt.Errorf("ollama embed request failed: %w", err)
 	}
-	return processEmbeddings(log, resp.Embeddings, "ollama")
+	return processEmbeddings(ctx, resp.Embeddings, "ollama")
 }
 
 type geminiProvider struct {
@@ -278,8 +273,6 @@ type geminiProvider struct {
 }
 
 func (p *geminiProvider) generate(ctx context.Context, texts []string) ([][]float32, error) {
-	log := logging.FromContext(ctx)
-
 	p.once.Do(func() {
 		client, err := genai.NewClient(ctx, &genai.ClientConfig{
 			APIKey: env.GoogleAPIKey.Get(),
@@ -312,7 +305,7 @@ func (p *geminiProvider) generate(ctx context.Context, texts []string) ([][]floa
 			raw[i] = emb
 		}
 	}
-	return processEmbeddings(log, raw, "gemini")
+	return processEmbeddings(ctx, raw, "gemini")
 }
 
 type bedrockProvider struct {
@@ -323,8 +316,6 @@ type bedrockProvider struct {
 }
 
 func (p *bedrockProvider) generate(ctx context.Context, texts []string) ([][]float32, error) {
-	log := logging.FromContext(ctx)
-
 	region := env.AWSDefaultRegion.Get()
 	if region == "" {
 		region = env.AWSRegion.Get()
@@ -366,7 +357,7 @@ func (p *bedrockProvider) generate(ctx context.Context, texts []string) ([][]flo
 		}
 		raw = append(raw, result.Embedding)
 	}
-	return processEmbeddings(log, raw, "bedrock")
+	return processEmbeddings(ctx, raw, "bedrock")
 }
 
 type bedrockEmbeddingResponse struct {
@@ -383,18 +374,19 @@ func embeddingHTTPClient(cfg *configv1.ADKEmbeddingConfig) (*http.Client, error)
 	})
 }
 
-func processEmbeddings(log *slog.Logger, embeddings [][]float32, provider string) ([][]float32, error) {
+func processEmbeddings(ctx context.Context, embeddings [][]float32, provider string) ([][]float32, error) {
+	log := logging.FromContext(ctx)
 	result := make([][]float32, 0, len(embeddings))
 	for _, embedding := range embeddings {
 		if len(embedding) > TargetDimension {
-			log.Debug("truncating embedding", "from", len(embedding), "to", TargetDimension)
+			log.DebugContext(ctx, "truncating embedding", "from", len(embedding), "to", TargetDimension)
 			embedding = normalizeL2(embedding[:TargetDimension])
 		} else if len(embedding) < TargetDimension {
 			return nil, fmt.Errorf("embedding dimension %d is less than required %d", len(embedding), TargetDimension)
 		}
 		result = append(result, embedding)
 	}
-	log.Info("successfully generated embeddings", "provider", provider, "count", len(result))
+	log.InfoContext(ctx, "successfully generated embeddings", "provider", provider, "count", len(result))
 	return result, nil
 }
 

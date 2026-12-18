@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"io"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -185,7 +184,7 @@ func TestNormalizeL2(t *testing.T) {
 }
 
 func TestProcessEmbeddings_RejectsUndersized(t *testing.T) {
-	_, err := processEmbeddings(slog.New(slog.DiscardHandler), [][]float32{{1, 2, 3}}, "test")
+	_, err := processEmbeddings(t.Context(), [][]float32{{1, 2, 3}}, "test")
 	if err == nil {
 		t.Fatal("expected error for undersized embedding")
 	}
