@@ -185,7 +185,7 @@ func (p *TokenPropagationPlugin) touch(entry *TokenCacheEntry) {
 //
 // The bound is per session so that a session presenting many distinct
 // credentials evicts its own entries and not those of unrelated sessions.
-func (p *TokenPropagationPlugin) evictOverSessionCapacity(sessionID string) {
+func (p *TokenPropagationPlugin) evictOverSessionCapacity(ctx context.Context, sessionID string) {
 	// The whole cache is walked because entries are not indexed by session, but
 	// only the keys of this session are collected, and only once the session can
 	// be over capacity at all.
@@ -199,7 +199,7 @@ func (p *TokenPropagationPlugin) evictOverSessionCapacity(sessionID string) {
 			keys = append(keys, key)
 		}
 	}
-	p.evictLeastRecentlyUsed(keys, len(keys)-maxEntriesPerSession, "session")
+	p.evictLeastRecentlyUsed(ctx, keys, len(keys)-maxEntriesPerSession, "session")
 }
 
 // evictOverCapacity drops the least recently used entries once the whole cache
@@ -207,7 +207,7 @@ func (p *TokenPropagationPlugin) evictOverSessionCapacity(sessionID string) {
 //
 // The sweep runs between runs only, so it cannot bound runs that see many
 // distinct credentials while they hold them.
-func (p *TokenPropagationPlugin) evictOverCapacity() {
+func (p *TokenPropagationPlugin) evictOverCapacity(ctx context.Context) {
 	overflow := len(p.tokenCache) - maxCacheEntries
 	if overflow <= 0 {
 		return
@@ -217,7 +217,7 @@ func (p *TokenPropagationPlugin) evictOverCapacity() {
 	for key := range p.tokenCache {
 		keys = append(keys, key)
 	}
-	p.evictLeastRecentlyUsed(keys, overflow, "cache")
+	p.evictLeastRecentlyUsed(ctx, keys, overflow, "cache")
 }
 
 // evictLeastRecentlyUsed drops the overflow least recently used entries among
@@ -227,7 +227,7 @@ func (p *TokenPropagationPlugin) evictOverCapacity() {
 // run that is between tool calls can lose the token it would have injected next.
 // It is reported above debug for that reason. The entry the caller just cached
 // is the most recently used, so it is never dropped here.
-func (p *TokenPropagationPlugin) evictLeastRecentlyUsed(keys []cacheKey, overflow int, bound string) {
+func (p *TokenPropagationPlugin) evictLeastRecentlyUsed(ctx context.Context, keys []cacheKey, overflow int, bound string) {
 	if overflow <= 0 {
 		return
 	}
@@ -238,12 +238,12 @@ func (p *TokenPropagationPlugin) evictLeastRecentlyUsed(keys []cacheKey, overflo
 	for _, key := range keys[:overflow] {
 		delete(p.tokenCache, key)
 	}
-	p.logger.Warn("dropped valid cached tokens to stay within capacity; callers may re-exchange",
+	p.logger.WarnContext(ctx, "dropped valid cached tokens to stay within capacity; callers may re-exchange",
 		"bound", bound, "dropped", overflow)
 }
 
 // setCachedToken caches a token for the session and subject.
-func (p *TokenPropagationPlugin) setCachedToken(sessionID, subject, token string, expiry int64) {
+func (p *TokenPropagationPlugin) setCachedToken(ctx context.Context, sessionID, subject, token string, expiry int64) {
 	// An empty subject identifies no principal, so an entry stored under it would
 	// be shared by every credential-less caller in the session.
 	if subject == "" {
@@ -259,8 +259,8 @@ func (p *TokenPropagationPlugin) setCachedToken(sessionID, subject, token string
 	p.tokenCache[cacheKey{sessionID: sessionID, subject: subject}] = entry
 	p.touch(entry)
 
-	p.evictOverSessionCapacity(sessionID)
-	p.evictOverCapacity()
+	p.evictOverSessionCapacity(ctx, sessionID)
+	p.evictOverCapacity(ctx)
 }
 
 func (p *TokenPropagationPlugin) getCachedActorToken() (*TokenCacheEntry, bool) {
@@ -313,7 +313,7 @@ func (p *TokenPropagationPlugin) BeforeRunCallback(ctx agent.InvocationContext) 
 		sessionID = session.ID()
 	}
 	if sessionID == "" {
-		p.logger.Debug("no session ID available, skipping token propagation")
+		p.logger.DebugContext(ctx, "no session ID available, skipping token propagation")
 		return nil, nil
 	}
 
@@ -323,7 +323,7 @@ func (p *TokenPropagationPlugin) BeforeRunCallback(ctx agent.InvocationContext) 
 	bearerToken := models.BearerTokenFromContext(ctx)
 
 	if bearerToken == "" {
-		p.logger.Debug("no bearer token in context, skipping token propagation", "session_id", sessionID)
+		p.logger.DebugContext(ctx, "no bearer token in context, skipping token propagation", "session_id", sessionID)
 		return nil, nil
 	}
 
@@ -334,9 +334,9 @@ func (p *TokenPropagationPlugin) BeforeRunCallback(ctx agent.InvocationContext) 
 		// Nothing on this path states an expiry for an opaque credential, and
 		// time.Unix(0, 0) would report the epoch as a deadline decades past.
 		if entry.Expiry == 0 {
-			p.logger.Debug("using cached STS token", "session_id", sessionID)
+			p.logger.DebugContext(ctx, "using cached STS token", "session_id", sessionID)
 		} else {
-			p.logger.Debug("using cached STS token", "session_id", sessionID,
+			p.logger.DebugContext(ctx, "using cached STS token", "session_id", sessionID,
 				"expires_in", time.Until(time.Unix(entry.Expiry, 0)).String())
 		}
 		return nil, nil
@@ -349,14 +349,14 @@ func (p *TokenPropagationPlugin) BeforeRunCallback(ctx agent.InvocationContext) 
 	}
 
 	if subjectToken == "" {
-		p.logger.Debug("empty subject token extracted, skipping", "session_id", sessionID)
+		p.logger.DebugContext(ctx, "empty subject token extracted, skipping", "session_id", sessionID)
 		return nil, nil
 	}
 
 	if p.integration != nil {
 		actorToken, err := p.actorTokenForExchange(ctx)
 		if err != nil {
-			p.logger.Error("failed to fetch actor token dynamically, skipping STS token exchange", "error", err, "session_id", sessionID)
+			p.logger.ErrorContext(ctx, "failed to fetch actor token dynamically, skipping STS token exchange", "error", err, "session_id", sessionID)
 			return nil, nil
 		}
 
@@ -371,7 +371,7 @@ func (p *TokenPropagationPlugin) BeforeRunCallback(ctx agent.InvocationContext) 
 			"", // requestedTokenType
 		)
 		if err != nil {
-			p.logger.Error("STS token exchange failed, tools may not authenticate", "error", err, "session_id", sessionID)
+			p.logger.ErrorContext(ctx, "STS token exchange failed, tools may not authenticate", "error", err, "session_id", sessionID)
 			return nil, nil
 		}
 
@@ -390,13 +390,13 @@ func (p *TokenPropagationPlugin) BeforeRunCallback(ctx agent.InvocationContext) 
 		// instead of reaching the STS.
 		expiry = earlierExpiry(expiry, extractJWTExpiry(subjectToken))
 		expiry = earlierExpiry(expiry, extractJWTExpiry(bearerToken))
-		p.setCachedToken(sessionID, subject, exchangedToken, expiry)
-		p.logger.Info("successfully exchanged and cached STS token", "session_id", sessionID)
+		p.setCachedToken(ctx, sessionID, subject, exchangedToken, expiry)
+		p.logger.InfoContext(ctx, "successfully exchanged and cached STS token", "session_id", sessionID)
 	} else {
 		// No STS integration — cache the raw subject token for header injection.
 		expiry := earlierExpiry(extractJWTExpiry(subjectToken), extractJWTExpiry(bearerToken))
-		p.setCachedToken(sessionID, subject, subjectToken, expiry)
-		p.logger.Debug("cached subject token (no STS exchange)", "session_id", sessionID)
+		p.setCachedToken(ctx, sessionID, subject, subjectToken, expiry)
+		p.logger.DebugContext(ctx, "cached subject token (no STS exchange)", "session_id", sessionID)
 	}
 
 	return nil, nil
@@ -404,7 +404,7 @@ func (p *TokenPropagationPlugin) BeforeRunCallback(ctx agent.InvocationContext) 
 
 // AfterRunCallback is called after the ADK run finishes.
 // It cleans up expired tokens from the cache.
-func (p *TokenPropagationPlugin) AfterRunCallback(_ agent.InvocationContext) {
+func (p *TokenPropagationPlugin) AfterRunCallback(ctx agent.InvocationContext) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -420,7 +420,7 @@ func (p *TokenPropagationPlugin) AfterRunCallback(_ agent.InvocationContext) {
 	}
 
 	if p.actorTokenCache != nil && p.actorTokenCache.HasExpired(p.bufferSeconds) {
-		p.logger.Debug("removing expired actor token from cache")
+		p.logger.DebugContext(ctx, "removing expired actor token from cache")
 		p.actorTokenCache = nil
 	}
 }
